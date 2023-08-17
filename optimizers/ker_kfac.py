@@ -5,7 +5,7 @@ import torch.optim as optim
 
 from utils.kfac_utils import (ComputeCovA, ComputeCovG)
 from utils.kfac_utils import update_running_stat
-from utils.kfac_utils import sobolev_kernel, sobolev_inv_kernel
+from utils.kfac_utils import sobolev_kernel, sobolev_inv_kernel, neg_sobolev_kernel
 
 
 class KerKFACOptimizer(optim.Optimizer):
@@ -22,6 +22,7 @@ class KerKFACOptimizer(optim.Optimizer):
                  temp=1.,
                  TCov=10,
                  TInv=100,
+                 helper_batch_size=200,
                  batch_averaged=True):
         if lr < 0.0:
             raise ValueError("Invalid learning rate: {}".format(lr))
@@ -35,6 +36,7 @@ class KerKFACOptimizer(optim.Optimizer):
         super(KerKFACOptimizer, self).__init__(model.parameters(), defaults)
         self.CovAHandler = ComputeCovA()
         self.CovGHandler = ComputeCovG()
+        self.helper_batch_size = helper_batch_size
         self.batch_averaged = batch_averaged
 
         self.known_modules = {'Linear', 'Conv2d'}
@@ -56,6 +58,8 @@ class KerKFACOptimizer(optim.Optimizer):
             self._kernel_fn = sobolev_kernel
         elif kernel_fn == 'sob_inv':
             self._kernel_fn = sobolev_inv_kernel
+        elif kernel_fn == 'neg_sob':
+            self._kernel_fn = neg_sobolev_kernel
         else:
             raise ValueError("Invalid kernel_fn: {}".format(kernel_fn))
         self._kernel = None
@@ -67,28 +71,32 @@ class KerKFACOptimizer(optim.Optimizer):
         self.TInv = TInv
 
     def update_kernel(self, inputs):
-        batch_inputs = inputs.reshape(inputs.shape[0], -1)
+        batch_inputs = inputs
+        if batch_inputs.ndim > 2:
+            batch_inputs = batch_inputs.reshape(batch_inputs.shape[0], -1)
         self._kernel = self._kernel_fn(batch_inputs, s=self._sob_s, T=self._temp) #.sqrt()
 
     def _save_input(self, module, input):
         if torch.is_grad_enabled() and self.steps % self.TCov == 0:
-            aa = self.CovAHandler(input[0].data, module, kernel=self._kernel)
-            # Initialize buffers
-            if self.steps == 0:
-                self.m_aa[module] = torch.diag(aa.new(aa.size(0)).fill_(1))
-            update_running_stat(aa, self.m_aa[module], self.stat_decay)
+            if input[0].shape[0] == self.helper_batch_size:
+                aa = self.CovAHandler(input[0].data, module, kernel=self._kernel)
+                # Initialize buffers
+                if self.steps == 0:
+                    self.m_aa[module] = torch.diag(aa.new(aa.size(0)).fill_(1))
+                update_running_stat(aa, self.m_aa[module], self.stat_decay)
 
     def _save_grad_output(self, module, grad_input, grad_output):
         # Accumulate statistics for Fisher matrices
         if self.acc_stats and self.steps % self.TCov == 0:
-            gg = self.CovGHandler(grad_output[0].data, 
-                                  module, 
-                                  self.batch_averaged,
-                                  kernel=self._kernel)
-            # Initialize buffers
-            if self.steps == 0:
-                self.m_gg[module] = torch.diag(gg.new(gg.size(0)).fill_(1))
-            update_running_stat(gg, self.m_gg[module], self.stat_decay)
+            if grad_output[0].shape[0] == self.helper_batch_size:
+                gg = self.CovGHandler(grad_output[0].data, 
+                                    module, 
+                                    self.batch_averaged,
+                                    kernel=self._kernel)
+                # Initialize buffers
+                if self.steps == 0:
+                    self.m_gg[module] = torch.diag(gg.new(gg.size(0)).fill_(1))
+                update_running_stat(gg, self.m_gg[module], self.stat_decay)
 
     def _prepare_model(self):
         count = 0

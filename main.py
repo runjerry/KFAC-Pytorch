@@ -1,5 +1,7 @@
 '''Train CIFAR10/CIFAR100 with PyTorch.'''
 import argparse
+import random
+import numpy as np
 import os
 from optimizers import (KFACOptimizer, KerKFACOptimizer, EKFACOptimizer)
 import torch
@@ -48,7 +50,8 @@ parser.add_argument('--stat_decay', default=0.95, type=float)
 parser.add_argument('--damping', default=0.03, type=float)
 parser.add_argument('--kl_clip', default=1e-2, type=float)
 parser.add_argument('--weight_decay', default=3e-3, type=float)
-parser.add_argument('--kernel_fn', default='sob_inv', type=str)
+parser.add_argument('--kernel_fn', default='sob', type=str)
+parser.add_argument('--use_qmc', default='True', type=bool)
 parser.add_argument('--sob_s', default=1.0, type=float)
 parser.add_argument('--temp', default=1., type=float)
 parser.add_argument('--scale', default=1., type=float)
@@ -117,6 +120,7 @@ elif optim_name == 'ker_kfac':
                               kernel_fn=args.kernel_fn,
                               sob_s=args.sob_s,
                               temp=args.temp,
+                              helper_batch_size=512,
                               TCov=args.TCov,
                               TInv=args.TInv)
 elif optim_name == 'ekfac':
@@ -178,6 +182,21 @@ def train(epoch):
     train_loss = 0
     correct = 0
     total = 0
+    # load qmc samples for g_ij computation
+    if args.use_qmc:
+
+        # samples = np.load("samples_200.npy").astype(np.float32)
+        # samples = samples.transpose()
+        # samples = samples.reshape(samples.shape[0], 3, 32, 32)
+        # samples = torch.from_numpy(samples).to(args.device)
+        
+         samples = [None] * 10
+         for i in range(10):
+            sample = np.load(f"samples_512_{i+1}.npy").astype(np.float32)
+            sample = sample.transpose()
+            sample = sample.reshape(sample.shape[0], 3, 32, 32)
+            sample = torch.from_numpy(sample).to(args.device)
+            samples[i] = sample
 
     lr_scheduler.step()
     desc = ('[%s][LR=%s] Loss: %.3f | Acc: %.3f%% (%d/%d)' %
@@ -185,21 +204,35 @@ def train(epoch):
 
     writer.add_scalar('train/lr', lr_scheduler.get_lr()[0], epoch)
 
-    prog_bar = tqdm(enumerate(trainloader), total=len(trainloader), desc=desc, leave=True)
+    prog_bar = tqdm(enumerate(trainloader), total=len(trainloader), 
+                    desc=desc, leave=True)
     for batch_idx, (inputs, targets) in prog_bar:
         inputs, targets = inputs.to(args.device), targets.to(args.device)
         optimizer.zero_grad()
+        sample_id = random.randint(0, 9)
+
         if hasattr(optimizer, '_kernel'):
-            optimizer.update_kernel(inputs)
+            if args.use_qmc:
+                kernel_inputs = samples[sample_id]
+            else:
+                kernel_inputs = inputs
+            optimizer.update_kernel(kernel_inputs)
+
         outputs = net(inputs)
         loss = criterion(outputs, targets)
-        if optim_name in ['kfac', 'ker_kfac', 'ekfac'] and optimizer.steps % optimizer.TCov == 0:
+        if optim_name in ['kfac', 'ker_kfac', 'ekfac'] and \
+            optimizer.steps % optimizer.TCov == 0:
+            if args.use_qmc:
+                fisher_outputs = net(samples[sample_id])
+            else:
+                fisher_outputs = outputs
             # compute true fisher
             optimizer.acc_stats = True
             with torch.no_grad():
-                sampled_y = torch.multinomial(torch.nn.functional.softmax(outputs.cpu().data, dim=1),
-                                              1).squeeze().cuda()
-            loss_sample = criterion(outputs, sampled_y)
+                sampled_y = torch.multinomial(
+                    torch.nn.functional.softmax(fisher_outputs.cpu().data, dim=1),
+                    1).squeeze().cuda()
+            loss_sample = criterion(fisher_outputs, sampled_y)
             loss_sample.backward(retain_graph=True)
             optimizer.acc_stats = False
             optimizer.zero_grad()  # clear the gradient for computing true-fisher.

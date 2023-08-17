@@ -9,6 +9,11 @@ def try_contiguous(x):
 
     return x
 
+def torch_lexsort(mat, dim=-1):
+    assert mat.ndim == 2
+    _, inv = torch.unique(mat, dim=dim, sorted=True, return_inverse=True)
+    return torch.argsort(inv)
+
 
 def _extract_patches(x, kernel_size, stride, padding):
     """
@@ -52,6 +57,24 @@ def sobolev_kernel(inputs, s=1.0, T=1.0):
 def sobolev_inv_kernel(inputs, s=1.0, T=1.0):
     sob_kernel = sobolev_kernel(inputs, s=s, T=T)
     return torch.inverse(sob_kernel)
+
+
+def neg_sobolev_kernel(inputs, s=1.0, T=1.):
+    sob_kernel = sobolev_kernel(inputs, s=s, T=T)
+    _, _, V = torch.pca_lowrank(inputs)
+    proj_inputs = torch.matmul(inputs, V[:, :4])  # [bs, 3]
+    diff = proj_inputs.unsqueeze(1) - proj_inputs.unsqueeze(0)
+    dist = 0.5 * torch.sum(diff**2, -1).sqrt()
+    dist = dist + 1e6 * torch.eye(dist.shape[0], device='cuda')
+    radius = dist.min(dim=-1)[0]
+    ball = radius ** 4
+    weights = torch.outer(ball, ball)
+    weights = weights * float(weights.nelement()) / weights.sum()
+
+    # sorted_inputs = inputs[torch_lexsort(inputs, dim=0)]
+    # delta = sorted_inputs[1:] - sorted_inputs[:-1]
+    # delta = torch.abs(torch.cat((delta, delta[-1:]), dim=0))
+    return sob_kernel * weights
 
 
 class ComputeMatGrad:
